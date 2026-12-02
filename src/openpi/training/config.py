@@ -22,6 +22,7 @@ import openpi.policies.droid_policy as droid_policy
 import openpi.policies.libero_policy as libero_policy
 import openpi.policies.ur5e_policy as ur5e_policy
 import openpi.shared.download as _download
+import openpi.shared.nnx_utils as nnx_utils
 import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.polaris_config as polaris_config
@@ -636,15 +637,22 @@ def _ur5e_zeroshot(name: str, base: str, *, delta: bool) -> "TrainConfig":
     )
 
 
-def _pi0_fast_ur5e(name: str, repo_id: str, *, lora: bool = False) -> "TrainConfig":
+def _pi0_fast_ur5e(name: str, repo_id: str, *, lora: bool = False, freeze_embedder: bool = False) -> "TrainConfig":
     """pi0-FAST auf UR5e-Daten. Alle Bedingungen teilen sich exakt dieselben Hyperparameter,
     damit sich Läufe nur in Datensatz (Sprachvielfalt) und Freeze-Strategie unterscheiden.
 
     lora=False: volles Fine-Tuning – Token-Embeddings werden mittrainiert (wie im Paper analysiert).
     lora=True:  LoRA – das Sprachmodell inkl. Embeddings (llm/embedder) bleibt eingefroren.
+    freeze_embedder=True: volles Fine-Tuning, nur die Token-Embeddings (llm/embedder) bleiben eingefroren.
     """
     variant = "gemma_2b_lora" if lora else "gemma_2b"
     model = pi0_fast.Pi0FASTConfig(action_dim=7, action_horizon=10, max_token_len=180, paligemma_variant=variant)
+    if lora:
+        freeze_filter = model.get_freeze_filter()
+    elif freeze_embedder:
+        freeze_filter = nnx_utils.PathRegex(".*llm.*embedder.*")
+    else:
+        freeze_filter = nnx.Nothing()
     return TrainConfig(
         name=name,
         model=model,
@@ -655,7 +663,7 @@ def _pi0_fast_ur5e(name: str, repo_id: str, *, lora: bool = False) -> "TrainConf
         save_interval=2_000,
         keep_period=10_000,
         seed=42,
-        freeze_filter=model.get_freeze_filter() if lora else nnx.Nothing(),
+        freeze_filter=freeze_filter,
         ema_decay=None if lora else 0.99,
     )
 
@@ -1133,6 +1141,21 @@ _CONFIGS = [
     _pi0_fast_ur5e("pi0_fast_ur5e_lora_test_1", "local/ur5e_blocks", lora=True),
     _pi0_fast_ur5e("pi0_fast_ur5e_full", "local/ur5e_blocks", lora=False),
     _pi0_fast_ur5e("pi0_fast_ur5e_full_v2", "local/ur5e_pi0-FAST", lora=False), 
+    _pi0_fast_ur5e("pi0_fast_ur5e_frozen_embedder_v2", "local/ur5e_pi0-FAST", freeze_embedder=True),
+    TrainConfig(
+        # pi0 mit komplett eingefrorenem PaliGemma-LLM; trainiert werden Action Expert (Suffix _1) und SigLIP.
+        name="pi0_ur5e_frozen_llm_v1",
+        model=pi0_config.Pi0Config(action_horizon=10),
+        data=LeRobotUR5eDataConfig(repo_id="local/ur5e_pi0-FAST", base_config=DataConfig(prompt_from_task=True)),
+        weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=20_000,
+        batch_size=32,
+        save_interval=2_000,
+        keep_period=10_000,
+        seed=42,
+        freeze_filter=nnx.All(nnx_utils.PathRegex(".*llm.*"), nnx.Not(nnx_utils.PathRegex(".*llm.*_1.*"))),
+        ema_decay=0.99,
+    ),
 
     # Zero-Shot: Basismodelle ohne Fine-Tuning (UR5e war im Vortraining). Delta- und Absolut-Variante.
     _ur5e_zeroshot("pi0_ur5e_zeroshot", "pi0_base", delta=True),
