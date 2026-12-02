@@ -19,11 +19,14 @@ Tisch-Schutz (der Client läuft dabei weiter):
 TABLE_Z_MIN einmal einmessen (siehe unten).
 Kameras: komprimierte Topics wie bei der Aufnahme, damit das Modell dieselben (JPEG-)Bilder sieht
 wie im Training.
+Limit: --max-infer N beendet nach N Inferenzen (erfolgreich dekodierte Chunks), Arm wird angehalten.
 
-Aufruf: python policy_client_pi0_fast.py --prompt "pick up the cube"
+Aufruf: python policy_client_pi0_fast.py --prompt "pick up the cube" [--max-infer 40]
 """
 import argparse
 import io
+import os
+import signal
 import threading
 import time
 
@@ -36,6 +39,7 @@ from PIL import Image
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from geometry_msgs.msg import PoseStamped
 from sensor_msgs.msg import CompressedImage, JointState
 from trajectory_msgs.msg import JointTrajectoryPoint
@@ -60,11 +64,11 @@ TABLE_HARD_MARGIN = 0.005   # Notbremse so viel unter TABLE_Z_MIN
 TCP_TOPIC = "/tcp_pose_broadcaster/pose"
 CAMERAS = {"base": "/camera/D415/color/image_raw/compressed",
            "wrist": "/camera/D405/color/image_raw/compressed"}
-ARM = ["shoulder_pan_joint", 
-       "shoulder_lift_joint", 
+ARM = ["shoulder_pan_joint",
+       "shoulder_lift_joint",
        "elbow_joint",
-       "wrist_1_joint", 
-       "wrist_2_joint", 
+       "wrist_1_joint",
+       "wrist_2_joint",
        "wrist_3_joint"]
 
 latest = {}       # neueste ROS-Nachrichten: "joints", "base", "wrist", "tcp"
@@ -173,8 +177,11 @@ def table_guard(traj, stop_event):
         time.sleep(0.02)
 
 
-def wait(fut):
+def wait(fut, timeout=None):
+    t0 = time.time()
     while not fut.done():
+        if timeout is not None and time.time() - t0 > timeout:
+            return None
         time.sleep(0.01)
     return fut.result()
 
@@ -182,9 +189,28 @@ def wait(fut):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--prompt", required=True)
-    prompt = p.parse_args().prompt
+    p.add_argument("--max-infer", type=int, default=0, help="nach so vielen Inferenzen beenden (0 = unbegrenzt)")
+    args = p.parse_args()
+    prompt, max_infer = args.prompt, args.max_infer
 
-    rclpy.init()
+    # Kein ROS-eigener SIGINT-Handler: sonst fährt ROS bei Ctrl+C sofort herunter und der Halte-Befehl
+    # im finally kommt nie an (Client hängt, Arm fährt den Chunk zu Ende).
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+
+    # Sauber beenden: Ctrl+C / SIGINT / SIGTERM setzen nur stop_event. Ein eigener Thread hält den Arm
+    # sofort an (auch wenn die Hauptschleife gerade in policy.infer blockiert) und beendet den Prozess
+    # nach 3 s hart, falls die Hauptschleife nicht von selbst fertig wird.
+    stop_event = threading.Event()
+    running = [False]
+
+    def on_signal(sig, frame):
+        print(f"\nStopp-Signal ({signal.Signals(sig).name}) – halte Arm an ...", flush=True)
+        stop_event.set()
+        if not running[0]:  # noch beim Start, Arm wurde nicht bewegt
+            os._exit(0)
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
     node = rclpy.create_node("policy_client_pi0_fast")
     node.create_subscription(JointState, "/joint_states", lambda m: store("joints", m), 10)
 
@@ -212,7 +238,6 @@ def main():
         print(f"  ... keine Daten von: {', '.join(missing)}", flush=True)
         time.sleep(2.0)
 
-    stop_event = threading.Event()
     if TABLE_Z_MIN is None:
         print("  ⚠ Tisch-Schutz AUS (TABLE_Z_MIN = None) – Hand am Not-Aus!", flush=True)
     else:
@@ -226,8 +251,21 @@ def main():
     print("  Daten ok. Verbinde mit Policy-Server ...", flush=True)
     policy = websocket_client_policy.WebsocketClientPolicy(HOST, PORT)
     print("Verbunden. Erste Inferenz (Kompilieren) kann einige Minuten dauern ...", flush=True)
+    if max_infer > 0:
+        print(f"  Limit: {max_infer} Inferenzen", flush=True)
 
+    def stopper():
+        stop_event.wait()
+        if wait(hold_position(traj), timeout=2.0) is not None:
+            print("Arm angehalten.", flush=True)
+        time.sleep(3.0)
+        print("Hauptschleife reagiert nicht (z. B. in der Inferenz) – beende hart.", flush=True)
+        os._exit(0)
+
+    running[0] = True
+    threading.Thread(target=stopper, daemon=True).start()
     g_last = None
+    n_infer = 0
     try:
         while not stop_event.is_set():
             # ---- 1. Beobachtung (nur mit frischen Gelenkwerten) ----
@@ -253,6 +291,7 @@ def main():
                 # pi0-FAST konnte die Tokens nicht dekodieren -> Chunk wäre Unsinn. Alten Plan weiterfahren.
                 print(f"Inferenz {latency * 1000:4.0f} ms | Decoding fehlgeschlagen – Chunk verworfen", flush=True)
                 continue
+            n_infer += 1
             chunk = np.asarray(result["actions"])
 
             # ---- 3. Schon gefahrene Aktionen überspringen ----
@@ -277,6 +316,8 @@ def main():
                     guard_note = f" | Tisch: unten begrenzt (Plan bis z = {min(zs):.3f} m)"
                 if abs(tcp_height(q) - latest["tcp"].pose.position.z) > 0.01:
                     guard_note += " | ⚠ TCP-Höhe passt nicht zur Messung"
+            if stop_event.is_set():
+                break
             if not targets:
                 wait(hold_position(traj))
             else:
@@ -293,6 +334,8 @@ def main():
                         velocities=v.tolist(),
                         time_from_start=Duration(sec=int(t), nanosec=int(t % 1 * 1e9)),
                     ))
+                if stop_event.is_set():  # Stopp während der Inferenz: nichts Neues mehr senden
+                    break
                 handle = wait(traj.send_goal_async(goal))
                 if not handle.accepted:
                     print("Trajektorie abgelehnt – Abbruch.")
@@ -308,11 +351,16 @@ def main():
                 g_last = g_new
 
             gs = np.clip(chunk[:GRIP_LOOKAHEAD, 6], 0.0, 1.0)
-            print(f"Inferenz {latency * 1000:4.0f} ms | Start bei Aktion {skip} | "
+            lim = f"/{max_infer}" if max_infer > 0 else ""
+            print(f"[{n_infer}{lim}] Inferenz {latency * 1000:4.0f} ms | Start bei Aktion {skip} | "
                   f"Greifer {g:.2f} -> {g_new:.2f} ({why}) | Plan {gs.min():.2f}..{gs.max():.2f}{guard_note}", flush=True)
 
             # ---- 7. Warten, bis neu geplant werden muss (bricht sofort ab, wenn der Tisch-Schutz auslöst) ----
             stop_event.wait(max(0.0, EXEC_STEPS * DT - latency))
+
+            if max_infer > 0 and n_infer >= max_infer:
+                print(f"Limit von {max_infer} Inferenzen erreicht – Ende.", flush=True)
+                break
 
     except KeyboardInterrupt:
         print("\nAbgebrochen.")
@@ -320,7 +368,8 @@ def main():
     finally:
         # Arm anhalten, sonst fährt er den Rest des Chunks zu Ende
         stop_event.set()
-        wait(hold_position(traj))
+        if wait(hold_position(traj), timeout=2.0) is None:
+            print("⚠ Halte-Befehl nicht bestätigt", flush=True)
         executor.shutdown()
         rclpy.try_shutdown()
 

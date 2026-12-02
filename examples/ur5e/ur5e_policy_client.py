@@ -25,6 +25,7 @@ HOST, PORT = "localhost", 8000
 EXEC_STEPS = 6      # so viele Aktionen pro Chunk ausführen
 DT = 0.2            # s pro Aktion (Training: 10 Hz, hier 2x langsamer)
 MAX_STEP = 0.06     # max. Gelenkänderung pro Aktion in rad
+MAX_CHUNKS = 0     # nach so vielen Chunks anhalten (0 = unbegrenzt)
 GRIP_OPEN, GRIP_CLOSED, GRIP_EFFORT = 0.098, 0.79, 20.0
 ARM = ["shoulder_pan_joint", 
        "shoulder_lift_joint", 
@@ -103,8 +104,14 @@ def main():
     print("Verbunden. Erste Inferenz (Kompilieren) kann einige Minuten dauern ...", flush=True)
 
     g_last = None
+    n_chunks = 0
     try:
         while True:
+            if MAX_CHUNKS and n_chunks >= MAX_CHUNKS:
+                print(f"\nLimit von {MAX_CHUNKS} Chunks erreicht – Arm wird angehalten.")
+                break
+            n_chunks += 1
+
             # ---- 1. Beobachtung ----
             q, g, names = read_state()
             obs = {
@@ -158,7 +165,8 @@ def main():
                 grip.send_goal_async(gg)
                 g_last = g_new
 
-            print(f"Inferenz {latency * 1000:4.0f} ms | Start bei Aktion {skip} | Greifer {g_new:.0f}")
+            limit = f"/{MAX_CHUNKS}" if MAX_CHUNKS else ""
+            print(f"Chunk {n_chunks}{limit} | Inferenz {latency * 1000:4.0f} ms | Start bei Aktion {skip} | Greifer {g_new:.0f}")
 
             # ---- 7. Warten, bis neu geplant werden muss ----
             time.sleep(max(0.0, EXEC_STEPS * DT - latency))
